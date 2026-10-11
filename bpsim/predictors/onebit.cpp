@@ -7,20 +7,20 @@
 #include "predictor.h"
 
 class OneBitPredictor : public BranchPredictor {
-  // TODO: constants, e.g.  static constexpr unsigned INDEX_BITS = ...;
-  // TODO: storage,   e.g.  Table counters_{1u << INDEX_BITS, 2, 1, Unsigned, "counters"};
+  static constexpr unsigned INDEX_BITS = 16;
+  static constexpr uint64_t TABLE_SIZE = 1u << INDEX_BITS;
+  static constexpr uint64_t INDEX_MASK = TABLE_SIZE - 1;
+  Table last_outcomes_{TABLE_SIZE, 1, 1, Unsigned, "last_outcomes"};
 
  public:
   bool predict(uint64_t pc) override {
-    // TODO
-    (void)pc;
-    return false;
+    uint64_t idx = pc & INDEX_MASK;
+    return last_outcomes_.get(idx) != 0;
   }
 
   void update(uint64_t pc, bool taken) override {
-    // TODO
-    (void)pc;
-    (void)taken;
+    uint64_t idx = pc & INDEX_MASK;
+    last_outcomes_.set(idx, taken ? 1 : 0);
   }
 };
 

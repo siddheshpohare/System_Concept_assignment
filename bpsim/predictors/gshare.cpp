@@ -5,22 +5,38 @@
 // globals, containers, or heap allocation. Sizes are your choice; bpsim counts
 // the bits and the total must stay within 64 Kbit (check with ./bpsim -s gshare).
 #include "predictor.h"
+#include "storage.h"
 
 class GsharePredictor : public BranchPredictor {
-  // TODO: constants, e.g.  static constexpr unsigned INDEX_BITS = ...;
-  // TODO: storage,   e.g.  Table counters_{1u << INDEX_BITS, 2, 1, Unsigned, "counters"};
-
  public:
+  static constexpr unsigned H_bits = 14;
+  static constexpr uint64_t TABLE_SIZE = 1ull << H_bits;
+
+  GsharePredictor()
+      : ghr_(H_bits, 0, Unsigned, "ghr"),
+        pht_(TABLE_SIZE, 2, 2, Unsigned, "pht") {}
+
   bool predict(uint64_t pc) override {
-    // TODO
-    (void)pc;
-    return false;
+    return pht_.get(index(pc)) >= 2;
   }
 
   void update(uint64_t pc, bool taken) override {
-    // TODO
-    (void)pc;
-    (void)taken;
+    const uint64_t idx = index(pc);
+    if (taken) {
+      pht_.inc(idx);
+    } else {
+      pht_.dec(idx);
+    }
+    ghr_.shiftIn(taken);
+  }
+
+ private:
+  static constexpr uint64_t INDEX_MASK = TABLE_SIZE - 1;
+  Register ghr_;
+  Table pht_;
+
+  uint64_t index(uint64_t pc) const {
+    return (pc ^ static_cast<uint64_t>(ghr_.get())) & INDEX_MASK;
   }
 };
 

@@ -14,12 +14,12 @@ class OneBitPredictor : public BranchPredictor {
 
  public:
   bool predict(uint64_t pc) override {
-    uint64_t idx = pc & INDEX_MASK;
+    uint64_t idx = (pc >> 2) & INDEX_MASK;
     return last_outcomes_.get(idx) != 0;
   }
 
   void update(uint64_t pc, bool taken) override {
-    uint64_t idx = pc & INDEX_MASK;
+    uint64_t idx = (pc >> 2) & INDEX_MASK;
     last_outcomes_.set(idx, taken ? 1 : 0);
   }
 };

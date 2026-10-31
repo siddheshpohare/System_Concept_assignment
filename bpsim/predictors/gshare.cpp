@@ -3,17 +3,18 @@
 // Keep ALL state in storage.h objects declared as members below (Register,
 // Table, DirectMappedCache, SetAssocCache). No other member variables, statics,
 // globals, containers, or heap allocation. Sizes are your choice; bpsim counts
-// the bits and the total must stay within 64 Kbit (check with ./bpsim -s gshare).
+// the bits and the total must stay within 64 Kbit (check with ./bpsim -s gshare).#include "predictor.h"
+// ... within 64 Kbit (check with ./bpsim -s gshare).
 #include "predictor.h"
 #include "storage.h"
 
 class GsharePredictor : public BranchPredictor {
  public:
-  static constexpr unsigned H_bits = 14;
-  static constexpr uint64_t TABLE_SIZE = 1ull << H_bits;
+  static constexpr unsigned HISTORY_BITS = 14;
+  static constexpr uint64_t TABLE_SIZE = 1ull << HISTORY_BITS;
 
   GsharePredictor()
-      : ghr_(H_bits, 0, Unsigned, "ghr"),
+      : ghr_(HISTORY_BITS, 0, Unsigned, "ghr"),
         pht_(TABLE_SIZE, 2, 2, Unsigned, "pht") {}
 
   bool predict(uint64_t pc) override {

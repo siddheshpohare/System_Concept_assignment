@@ -4,107 +4,214 @@
 // Table, DirectMappedCache, SetAssocCache). No other member variables, statics,
 // globals, containers, or heap allocation. Sizes are your choice; bpsim counts
     // mine.cpp — Part B: dual-history perceptron with chooser + loop predictor.
+// mine.cpp -- Part B: base table + perceptron specialist + loop predictor,
+// arbitrated by a learned per-PC selector.
+//
+// Idea
+// ----
+// No single predictor is best for every branch, and 64 Kbit is far too small to
+// give every static branch rich state. So the budget is split by *role*:
+//
+//   1. Loop predictor  - a small tagged table that learns fixed trip counts and
+//                        predicts loop exits exactly. Entries are only allocated
+//                        for branches that look like a loop exit, and mature
+//                        entries are protected from eviction, so non-loop
+//                        branches cannot thrash it.
+//   2. Base table      - large, cheap 2-bit counters indexed by PC and the last
+//                        global outcome. Cheap enough to cover thousands of
+//                        branches, and one history bit is enough to capture
+//                        simple branch-to-branch correlation.
+//   3. Perceptron      - a few rows with long (32-bit) history, mixing 24 bits of
+//                        global history with an 8-bit per-code-region history.
+//                        A specialist for branches that need long history.
+//   4. Selector        - 2-bit counters indexed by PC, trained only when the base
+//                        table and the perceptron disagree, toward whichever was
+//                        right. Learns per branch which component to trust.
+//
+// Prediction:  loop predictor if it is confident, otherwise the selected one of
+//              {base, perceptron}.
+//
+// Storage: 65,456 bits of the 65,536 allowed (check with ./bpsim -s mine).
 #include "predictor.h"
 
 class MyPredictor : public BranchPredictor {
-  static constexpr unsigned ROW_BITS = 6;
-  static constexpr uint64_t ROWS = 1ull << ROW_BITS;
-  static constexpr unsigned SHORT_HISTORY_BITS = 32;
-  static constexpr unsigned LONG_HISTORY_BITS = 64;
-  static constexpr uint64_t SHORT_WEIGHTS_PER_ROW = SHORT_HISTORY_BITS + 1;
-  static constexpr uint64_t LONG_WEIGHTS_PER_ROW = LONG_HISTORY_BITS + 1;
-  static constexpr int SHORT_THRESHOLD = 76;
-  static constexpr int LONG_THRESHOLD = 138;
-  static constexpr unsigned BIMODAL_BITS = 12;
-  static constexpr uint64_t BIMODAL_SIZE = 1ull << BIMODAL_BITS;
-  static constexpr uint64_t BIMODAL_MASK = BIMODAL_SIZE - 1;
-  static constexpr int BIMODAL_FALLBACK_CUTOFF = 24;
+  // ---- Perceptron (specialist) ------------------------------------------
+  static constexpr uint64_t ROWS = 44;
+  static constexpr unsigned HISTORY_BITS = 32;
+  static constexpr uint64_t WEIGHTS_PER_ROW = HISTORY_BITS + 1;  // + bias
+  static constexpr unsigned WEIGHT_BITS = 8;
+  static constexpr int THRESHOLD = 170;
 
-  // Loop entry data: confidence(2) | learned trip count(16) | current count(16).
-  static constexpr unsigned LOOP_INDEX_BITS = 7;
-  static constexpr uint64_t LOOP_ENTRIES = 1ull << LOOP_INDEX_BITS;
-  static constexpr uint64_t LOOP_INDEX_MASK = LOOP_ENTRIES - 1;
-  static constexpr uint64_t COUNT_MASK = 0xffffull;
-  static constexpr unsigned TRIP_SHIFT = 16;
-  static constexpr unsigned CONF_SHIFT = 32;
+  static constexpr unsigned REGION_BITS = 3;
+  static constexpr unsigned REGION_COUNT = 1u << REGION_BITS;
+  static constexpr unsigned REGION_HISTORY_BITS = 8;
+  static constexpr uint64_t REGION_HISTORY_MASK = (1ull << REGION_HISTORY_BITS) - 1;
+  static constexpr uint64_t GLOBAL_PART_MASK =
+      (1ull << (HISTORY_BITS - REGION_HISTORY_BITS)) - 1;
 
-  Register short_history_{SHORT_HISTORY_BITS, 0, Unsigned, "short_history"};
-  Register long_history_{LONG_HISTORY_BITS, 0, Unsigned, "long_history"};
-  Table short_weights_{ROWS * SHORT_WEIGHTS_PER_ROW, 8, 0, Signed, "short_weights"};
-  Table long_weights_{ROWS * LONG_WEIGHTS_PER_ROW, 8, 0, Signed, "long_weights"};
-  Table chooser_{ROWS, 2, 1, Unsigned, "chooser"};
-  Table bimodal_{BIMODAL_SIZE, 2, 1, Unsigned, "bimodal"};
-  DirectMappedCache loop_table_{LOOP_ENTRIES, 16, 34, Unsigned, "loop_table"};
+  // ---- Base table and selector -------------------------------------------
+  static constexpr uint64_t BASE_ENTRIES = 18800;
+  static constexpr uint64_t SELECTOR_ENTRIES = 5000;
 
-  uint64_t rowIndex(uint64_t pc) const { return (pc >> 2) & (ROWS - 1); }
-  uint64_t loopIndex(uint64_t pc) const { return (pc >> 2) & LOOP_INDEX_MASK; }
-  uint64_t bimodalIndex(uint64_t pc) const { return (pc >> 2) & BIMODAL_MASK; }
-  uint64_t loopTag(uint64_t pc) const {
-    return (pc >> (2 + LOOP_INDEX_BITS)) & 0xffffull;
+  // ---- Loop predictor ------------------------------------------------------
+  // Entry data = current count | trip count << 6 | confidence << 12.
+  static constexpr unsigned LOOP_SET_BITS = 6;
+  static constexpr uint64_t LOOP_SETS = 1ull << LOOP_SET_BITS;
+  static constexpr unsigned LOOP_WAYS = 4;
+  static constexpr unsigned LOOP_TAG_BITS = 8;
+  static constexpr uint64_t LOOP_TAG_MASK = (1ull << LOOP_TAG_BITS) - 1;
+  static constexpr uint64_t COUNT_MASK = 0x3full;
+  static constexpr unsigned TRIP_SHIFT = 6;
+  static constexpr unsigned CONF_SHIFT = 12;
+  static constexpr uint64_t CONF_MAX = 7;      // 3-bit confidence
+  static constexpr uint64_t CONF_USE = 7;      // fully confident before predicting
+  static constexpr uint64_t CONF_PROTECT = 4;  // entries at/above this are not evicted
+
+  Register history_{HISTORY_BITS, 0, Unsigned, "history"};
+  Table regional_histories_{
+      REGION_COUNT, REGION_HISTORY_BITS, 0, Unsigned, "regional_histories"};
+  Table weights_{
+      ROWS * WEIGHTS_PER_ROW, WEIGHT_BITS, 0, Signed, "weights"};
+  Table base_{BASE_ENTRIES, 2, 1, Unsigned, "base"};
+  Table selector_{SELECTOR_ENTRIES, 2, 2, Unsigned, "selector"};
+  SetAssocCache loop_table_{
+      LOOP_SETS, LOOP_WAYS, LOOP_TAG_BITS, 15, Manual, Unsigned, "loop_table"};
+
+  // ---- Indexing ---------------------------------------------------------------
+  uint64_t rowIndex(uint64_t pc) const { return (pc >> 2) % ROWS; }
+
+  uint64_t selectorIndex(uint64_t pc) const {
+    return (pc >> 2) % SELECTOR_ENTRIES;
   }
 
-  int score(const Table& weights, uint64_t history, uint64_t row,
-            unsigned history_bits, uint64_t weights_per_row) const {
-    const uint64_t base = row * weights_per_row;
-    int sum = static_cast<int>(weights.get(base + history_bits));
-    for (unsigned i = 0; i < history_bits; ++i) {
+  uint64_t baseIndex(uint64_t pc) const {
+    const uint64_t last = static_cast<uint64_t>(history_.get()) & 1ull;
+    return (((pc >> 2) << 1) | last) % BASE_ENTRIES;
+  }
+
+  uint64_t regionIndex(uint64_t pc) const {
+    return (pc >> 12) & (REGION_COUNT - 1);
+  }
+
+  // Perceptron input: region history in the low bits, global history above it.
+  uint64_t perceptronHistory(uint64_t pc) const {
+    const uint64_t regional =
+        static_cast<uint64_t>(regional_histories_.get(regionIndex(pc)));
+    const uint64_t global =
+        static_cast<uint64_t>(history_.get()) & GLOBAL_PART_MASK;
+    return regional | (global << REGION_HISTORY_BITS);
+  }
+
+  void updateRegionalHistory(uint64_t pc, bool taken) {
+    const uint64_t region = regionIndex(pc);
+    uint64_t local = static_cast<uint64_t>(regional_histories_.get(region));
+    local = ((local << 1) | (taken ? 1ull : 0ull)) & REGION_HISTORY_MASK;
+    regional_histories_.set(region, static_cast<int64_t>(local));
+  }
+
+  // ---- Perceptron ---------------------------------------------------------------
+  int score(uint64_t history, uint64_t row) const {
+    const uint64_t base = row * WEIGHTS_PER_ROW;
+    int sum = static_cast<int>(weights_.get(base + HISTORY_BITS));  // bias
+    for (unsigned i = 0; i < HISTORY_BITS; ++i) {
       const int x = ((history >> i) & 1ull) ? 1 : -1;
-      sum += static_cast<int>(weights.get(base + i)) * x;
+      sum += static_cast<int>(weights_.get(base + i)) * x;
     }
     return sum;
   }
 
-  void train(Table& weights, uint64_t history, uint64_t row,
-             unsigned history_bits, uint64_t weights_per_row,
-             int threshold, bool taken, int y) {
+  void train(uint64_t history, uint64_t row, bool taken, int y) {
     const bool prediction = (y >= 0);
     const int magnitude = (y >= 0) ? y : -y;
-    if (prediction == taken && magnitude > threshold) return;
+    if (prediction == taken && magnitude > THRESHOLD) return;
+
     const int target = taken ? 1 : -1;
-    const uint64_t base = row * weights_per_row;
-    for (unsigned i = 0; i < history_bits; ++i) {
+    const uint64_t base = row * WEIGHTS_PER_ROW;
+    for (unsigned i = 0; i < HISTORY_BITS; ++i) {
       const int x = ((history >> i) & 1ull) ? 1 : -1;
-      if (target * x > 0) weights.inc(base + i);
-      else weights.dec(base + i);
+      if (target * x > 0) {
+        weights_.inc(base + i);
+      } else {
+        weights_.dec(base + i);
+      }
     }
-    if (taken) weights.inc(base + history_bits);
-    else weights.dec(base + history_bits);
+    if (taken) {
+      weights_.inc(base + HISTORY_BITS);
+    } else {
+      weights_.dec(base + HISTORY_BITS);
+    }
+  }
+
+  // ---- Loop predictor -------------------------------------------------------------
+  uint64_t loopSet(uint64_t pc) const { return (pc >> 2) & (LOOP_SETS - 1); }
+
+  uint64_t loopTag(uint64_t pc) const {
+    return (pc >> (2 + LOOP_SET_BITS)) & LOOP_TAG_MASK;
   }
 
   bool loopPredict(uint64_t pc, bool& confident) const {
-    const uint64_t idx = loopIndex(pc);
     confident = false;
-    if (!loop_table_.hit(idx, loopTag(pc))) return false;
-    const uint64_t data = static_cast<uint64_t>(loop_table_.read(idx));
+    const uint64_t set = loopSet(pc);
+    const int way = loop_table_.lookup(set, loopTag(pc));
+    if (way < 0) return false;
+
+    const uint64_t data = static_cast<uint64_t>(loop_table_.read(set, way));
     const uint64_t current = data & COUNT_MASK;
     const uint64_t trip = (data >> TRIP_SHIFT) & COUNT_MASK;
-    const uint64_t confidence = (data >> CONF_SHIFT) & 3ull;
-    if (trip < 2 || confidence < 3) return false;
+    const uint64_t confidence = (data >> CONF_SHIFT) & CONF_MAX;
+    if (trip < 2 || confidence < CONF_USE) return false;
+
     confident = true;
-    return current < trip;
+    return current < trip;  // taken until the learned trip count is reached
   }
 
-  void updateLoop(uint64_t pc, bool taken) {
-    const uint64_t idx = loopIndex(pc);
-    const uint64_t tag = loopTag(pc);
-    if (!loop_table_.hit(idx, tag)) {
-      loop_table_.insert(idx, tag, taken ? 1 : 0);
+  // Only allocate when the base table predicted taken but the branch was not
+  // taken: the signature of a loop exit. Never evict a mature entry.
+  void allocateLoop(uint64_t pc, bool taken, bool base_pred) {
+    if (!(base_pred && !taken)) return;
+
+    const uint64_t set = loopSet(pc);
+    int victim = -1;
+    uint64_t lowest = CONF_MAX + 1;
+    for (unsigned w = 0; w < LOOP_WAYS; ++w) {
+      if (!loop_table_.valid(set, w)) {
+        victim = static_cast<int>(w);
+        break;
+      }
+      const uint64_t confidence =
+          (static_cast<uint64_t>(loop_table_.read(set, w)) >> CONF_SHIFT) & CONF_MAX;
+      if (confidence < lowest) {
+        lowest = confidence;
+        victim = static_cast<int>(w);
+      }
+    }
+    if (victim < 0) return;
+    if (loop_table_.valid(set, victim) && lowest >= CONF_PROTECT) return;
+    loop_table_.insertAt(set, victim, loopTag(pc), 0);
+  }
+
+  void updateLoop(uint64_t pc, bool taken, bool base_pred) {
+    const uint64_t set = loopSet(pc);
+    const int way = loop_table_.lookup(set, loopTag(pc));
+    if (way < 0) {
+      allocateLoop(pc, taken, base_pred);
       return;
     }
 
-    const uint64_t old_data = static_cast<uint64_t>(loop_table_.read(idx));
+    const uint64_t old_data = static_cast<uint64_t>(loop_table_.read(set, way));
     uint64_t current = old_data & COUNT_MASK;
     uint64_t trip = (old_data >> TRIP_SHIFT) & COUNT_MASK;
-    uint64_t confidence = (old_data >> CONF_SHIFT) & 3ull;
+    uint64_t confidence = (old_data >> CONF_SHIFT) & CONF_MAX;
 
     if (taken) {
+      // Running past the learned trip count weakens confidence.
       if (trip != 0 && confidence >= 2 && current >= trip) --confidence;
       if (current < COUNT_MASK) ++current;
     } else {
       const uint64_t observed_trip = current;
       if (observed_trip != 0) {
         if (trip == observed_trip) {
-          if (confidence < 3) ++confidence;
+          if (confidence < CONF_MAX) ++confidence;
         } else if (trip == 0) {
           trip = observed_trip;
           confidence = 1;
@@ -119,9 +226,9 @@ class MyPredictor : public BranchPredictor {
       current = 0;
     }
 
-    const uint64_t new_data = current | (trip << TRIP_SHIFT) |
-                              (confidence << CONF_SHIFT);
-    loop_table_.write(idx, static_cast<int64_t>(new_data));
+    loop_table_.write(
+        set, way,
+        static_cast<int64_t>(current | (trip << TRIP_SHIFT) | (confidence << CONF_SHIFT)));
   }
 
  public:
@@ -130,46 +237,43 @@ class MyPredictor : public BranchPredictor {
     const bool loop_prediction = loopPredict(pc, loop_confident);
     if (loop_confident) return loop_prediction;
 
-    const uint64_t row = rowIndex(pc);
-    const int short_score = score(short_weights_, static_cast<uint64_t>(short_history_.get()),
-                                  row, SHORT_HISTORY_BITS, SHORT_WEIGHTS_PER_ROW);
-    const int long_score = score(long_weights_, static_cast<uint64_t>(long_history_.get()),
-                                 row, LONG_HISTORY_BITS, LONG_WEIGHTS_PER_ROW);
-    const int selected_score = chooser_.get(row) >= 2 ? long_score : short_score;
-    const int magnitude = selected_score >= 0 ? selected_score : -selected_score;
-    if (magnitude < BIMODAL_FALLBACK_CUTOFF)
-      return bimodal_.get(bimodalIndex(pc)) >= 2;
-    return selected_score >= 0;
+    const bool base_prediction = base_.get(baseIndex(pc)) >= 2;
+    const bool perceptron_prediction =
+        score(perceptronHistory(pc), rowIndex(pc)) >= 0;
+
+    return selector_.get(selectorIndex(pc)) >= 2 ? perceptron_prediction
+                                                  : base_prediction;
   }
 
   void update(uint64_t pc, bool taken) override {
     const uint64_t row = rowIndex(pc);
-    const uint64_t short_history = static_cast<uint64_t>(short_history_.get());
-    const uint64_t long_history = static_cast<uint64_t>(long_history_.get());
-    const int short_score = score(short_weights_, short_history, row,
-                                  SHORT_HISTORY_BITS, SHORT_WEIGHTS_PER_ROW);
-    const int long_score = score(long_weights_, long_history, row,
-                                 LONG_HISTORY_BITS, LONG_WEIGHTS_PER_ROW);
-    const bool short_prediction = short_score >= 0;
-    const bool long_prediction = long_score >= 0;
+    const uint64_t history = perceptronHistory(pc);  // as seen at prediction time
+    const int y = score(history, row);
+    const bool perceptron_prediction = (y >= 0);
 
-    train(short_weights_, short_history, row, SHORT_HISTORY_BITS,
-          SHORT_WEIGHTS_PER_ROW, SHORT_THRESHOLD, taken, short_score);
-    train(long_weights_, long_history, row, LONG_HISTORY_BITS,
-          LONG_WEIGHTS_PER_ROW, LONG_THRESHOLD, taken, long_score);
+    const uint64_t base_idx = baseIndex(pc);
+    const bool base_prediction = base_.get(base_idx) >= 2;
 
-    if (short_prediction != long_prediction) {
-      if (short_prediction == taken) chooser_.dec(row);
-      else chooser_.inc(row);
+    train(history, row, taken, y);
+
+    if (taken) {
+      base_.inc(base_idx);
+    } else {
+      base_.dec(base_idx);
     }
 
-    const uint64_t bidx = bimodalIndex(pc);
-    if (taken) bimodal_.inc(bidx);
-    else bimodal_.dec(bidx);
+    // Train the selector only when the two components disagree.
+    if (perceptron_prediction != base_prediction) {
+      if (perceptron_prediction == taken) {
+        selector_.inc(selectorIndex(pc));
+      } else {
+        selector_.dec(selectorIndex(pc));
+      }
+    }
 
-    updateLoop(pc, taken);
-    short_history_.shiftIn(taken);
-    long_history_.shiftIn(taken);
+    updateLoop(pc, taken, base_prediction);
+    updateRegionalHistory(pc, taken);
+    history_.shiftIn(taken);  // only after everything above used the old history
   }
 };
 
